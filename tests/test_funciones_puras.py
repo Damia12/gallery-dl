@@ -578,3 +578,136 @@ class TestMensajeDeTimeout:
         """El camino del except arma el `res` a mano y puede no traer la URL."""
         dsc._imprimir_resumen_url(self._res())
         assert str(dsc.TIMEOUT_ACTIVIDAD) in capsys.readouterr().out
+
+
+# =============================================================================
+# La purga de posts_fallidos.json pregunta antes de borrar
+#    Antes borraba sola al arrancar. Con el ritmo real (un hilo vuelve cada
+#    varios meses) una entrada vieja no es ruido: puede ser un post que el
+#    usuario todavía no revisó. Sin respuesta explícita, no se borra nada.
+# =============================================================================
+
+
+def _escribir_fallidos(dsc, entradas: dict):
+    p = dsc.TMP_PATH / "posts_fallidos.json"
+    p.write_text(json.dumps(entradas, ensure_ascii=False, indent=2), encoding="utf-8")
+    return p
+
+
+def _hace(dias: int) -> str:
+    from datetime import datetime, timedelta
+
+    return (datetime.now() - timedelta(days=dias)).strftime("%Y-%m-%d")
+
+
+class TestPurgaPreguntaAntesDeBorrar:
+    ENTRADAS = {
+        "https://simpcity.cr/threads/hilo-viejo.1": {"fecha": _hace(20), "intentos": 1},
+        "https://simpcity.cr/threads/hilo-reciente.2": {"fecha": _hace(2), "intentos": 1},
+        "https://simpcity.cr/threads/hilo-cronico.3": {"fecha": _hace(30), "intentos": 4},
+    }
+
+    def test_sin_respuesta_no_borra_nada(self, dsc):
+        p = _escribir_fallidos(dsc, self.ENTRADAS)
+        antes = p.read_bytes()
+        dsc.purgar_posts_fallidos(preguntar=lambda *_: None)
+        assert p.read_bytes() == antes, "borró sin autorización"
+
+    def test_respuesta_no_no_borra_nada(self, dsc):
+        p = _escribir_fallidos(dsc, self.ENTRADAS)
+        antes = p.read_bytes()
+        dsc.purgar_posts_fallidos(preguntar=lambda *_: "n")
+        assert p.read_bytes() == antes
+
+    def test_con_si_borra_solo_las_viejas_no_cronicas(self, dsc):
+        p = _escribir_fallidos(dsc, self.ENTRADAS)
+        dsc.purgar_posts_fallidos(preguntar=lambda *_: "s")
+        quedan = json.loads(p.read_text(encoding="utf-8"))
+        assert set(quedan) == {
+            "https://simpcity.cr/threads/hilo-reciente.2",
+            "https://simpcity.cr/threads/hilo-cronico.3",
+        }
+
+    @pytest.mark.parametrize("respuesta", ["s", "S", "si", "Sí", " sí ", "y"])
+    def test_acepta_las_formas_de_decir_que_si(self, dsc, respuesta):
+        p = _escribir_fallidos(dsc, self.ENTRADAS)
+        dsc.purgar_posts_fallidos(preguntar=lambda *_: respuesta)
+        assert "https://simpcity.cr/threads/hilo-viejo.1" not in json.loads(
+            p.read_text(encoding="utf-8")
+        )
+
+    def test_sin_candidatas_no_pregunta_ni_hace_esperar(self, dsc):
+        """Si no hay nada que borrar, no hay 5 segundos de espera para nada."""
+        _escribir_fallidos(
+            dsc,
+            {
+                "https://simpcity.cr/threads/hilo-reciente.2": {"fecha": _hace(2), "intentos": 1},
+                "https://simpcity.cr/threads/hilo-cronico.3": {"fecha": _hace(30), "intentos": 4},
+            },
+        )
+
+        def no_deberia_preguntar(*_):
+            raise AssertionError("preguntó sin tener nada que borrar")
+
+        dsc.purgar_posts_fallidos(preguntar=no_deberia_preguntar)
+
+    def test_muestra_que_borraria_antes_de_preguntar(self, dsc, capsys):
+        _escribir_fallidos(dsc, self.ENTRADAS)
+        dsc.purgar_posts_fallidos(preguntar=lambda *_: None)
+        salida = capsys.readouterr().out
+        assert "hilo-viejo.1" in salida
+        assert "hilo-cronico.3" not in salida and "hilo-reciente.2" not in salida
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="lectura de teclado vía msvcrt")
+class TestPreguntaConTimeout:
+    """La lectura con límite de tiempo, con un teclado de mentira."""
+
+    @staticmethod
+    def _teclado(monkeypatch, teclas):
+        import types
+
+        cola = list(teclas)
+        falso = types.SimpleNamespace(
+            kbhit=lambda: bool(cola),
+            getwch=lambda: cola.pop(0),
+            getwche=lambda: cola.pop(0),
+        )
+        monkeypatch.setitem(sys.modules, "msvcrt", falso)
+        return cola
+
+    def test_sin_teclas_vence_y_devuelve_none(self, dsc, monkeypatch):
+        import time
+
+        self._teclado(monkeypatch, [])
+        t0 = time.monotonic()
+        assert dsc.preguntar_con_timeout("¿?", segundos=0.3) is None
+        assert time.monotonic() - t0 >= 0.3
+
+    def test_lee_hasta_enter(self, dsc, monkeypatch):
+        self._teclado(monkeypatch, ["s", "i", "\r"])
+        assert dsc.preguntar_con_timeout("¿?", segundos=2) == "si"
+
+    def test_texto_sin_enter_cuenta_como_sin_respuesta(self, dsc, monkeypatch):
+        """Escribir 's' y no confirmar no es una autorización."""
+        self._teclado(monkeypatch, ["s"])
+        assert dsc.preguntar_con_timeout("¿?", segundos=0.3) is None
+
+
+def test_monitor_se_abre_entre_el_centinela_y_la_purga():
+    """`wt -w 0 split-pane` divide la pestaña activa *en ese momento*, no la
+    que lanzó el script: `wt` no sabe desde dónde lo llamaron. Con el split
+    detrás de la purga —que espera 5 s una respuesta— cambiar de pestaña en
+    ese rato mandaba el monitor a la pestaña equivocada. Pasó el 2026-11-18.
+
+    Las dos cotas importan: antes del centinela, el monitor arrancaría, no lo
+    encontraría y se cerraría en su primer ciclo. Se mira sobre el fuente de
+    `main()` porque ejecutarlo abriría paneles reales de Windows Terminal.
+    """
+    src = (Path(__file__).parent.parent / "descarga.py").read_text(encoding="utf-8")
+    main = src[src.index("def main():") :]
+    centinela = main.index("f.write(str(os.getpid()))")
+    split = main.index('"split-pane"')
+    purga = main.index("purgar_posts_fallidos()")
+    assert centinela < split, "el monitor arranca antes de que exista el centinela"
+    assert split < purga, "el monitor se abre después de la purga: puede caer en otra pestaña"

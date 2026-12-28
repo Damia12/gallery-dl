@@ -302,13 +302,68 @@ def guardar_posts_fallidos(data: dict):
         print(f"  {YELLOW}[!] No se pudo guardar posts_fallidos.json: {e}{RESET}")
 
 
-def purgar_posts_fallidos(dias: int = 7, min_intentos: int = 3):
-    """Elimina entradas antiguas de posts_fallidos.json.
+PURGA_ESPERA = 5  # segundos para autorizar la purga; sin respuesta no se borra
 
-    Reglas:
-    - Si intentos < min_intentos Y fecha > dias -> eliminar.
-    - Si intentos >= min_intentos -> conservar (fallo crónico).
+
+def preguntar_con_timeout(pregunta: str, segundos: float = 5):
+    """Escribe `pregunta` y lee una línea hasta Enter, con límite de tiempo.
+
+    Devuelve lo escrito, o None si vence el plazo antes del Enter. Lo que se
+    haya tecleado sin confirmar cuenta como **sin respuesta**: escribir una `s`
+    y no apretar Enter no es una autorización. Al vencer se vacía lo que quedó
+    en el buffer del teclado, para que no lo consuma el "Presiona Enter para
+    salir" del final del lote y cierre la ventana sin que se haya leído nada.
     """
+    print(pregunta, end="", flush=True)
+    fin = time.monotonic() + segundos
+
+    if IS_WINDOWS:
+        import msvcrt  # se importa acá para que los tests puedan sustituirlo
+
+        texto = ""
+        while time.monotonic() < fin:
+            if not msvcrt.kbhit():
+                time.sleep(0.05)
+                continue
+            tecla = msvcrt.getwch()
+            if tecla in ("\r", "\n"):
+                print()
+                return texto
+            if tecla == "\b":
+                if texto:
+                    texto = texto[:-1]
+                    print("\b \b", end="", flush=True)
+                continue
+            texto += tecla
+            print(tecla, end="", flush=True)
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+        print()
+        return None
+
+    import select
+
+    listo, _, _ = select.select([sys.stdin], [], [], segundos)
+    if not listo:
+        print()
+        return None
+    return sys.stdin.readline().rstrip("\n")
+
+
+def purgar_posts_fallidos(dias: int = 7, min_intentos: int = 3, preguntar=None):
+    """Ofrece borrar las entradas antiguas de posts_fallidos.json.
+
+    Candidatas: menos de `min_intentos` intentos y fecha de hace `dias` o más.
+    Las que llegaron a `min_intentos` son fallo crónico y no se ofrecen nunca.
+
+    **No borra sin permiso.** Antes lo hacía sola al arrancar, pero con el ritmo
+    real —66 corridas en 24 días, un hilo vuelve cada varios meses— una entrada
+    de hace una semana no es ruido: puede ser un post que todavía no se revisó.
+    Ahora lista lo que borraría y pregunta; sin un "sí" explícito en
+    `PURGA_ESPERA` segundos, no toca nada. Si no hay candidatas no pregunta,
+    para no meter una espera inútil en cada arranque.
+    """
+    preguntar = preguntar or preguntar_con_timeout
     pf_path = PATHS["posts_fallidos_file"]
     if not pf_path.exists():
         return
@@ -318,34 +373,49 @@ def purgar_posts_fallidos(dias: int = 7, min_intentos: int = 3):
         return
 
     ahora = datetime.now()
-    eliminados = 0
+    candidatas = {}  # url -> texto de antigüedad para mostrar
 
-    for url_key in list(fallidos.keys()):
-        entrada = fallidos[url_key]
-        intentos = entrada.get("intentos", 0)
-        fecha_str = entrada.get("fecha", "")
-
-        # Conservar crónicos (muchas fallas)
-        if intentos >= min_intentos:
-            continue
-
+    for url_key, entrada in fallidos.items():
+        if entrada.get("intentos", 0) >= min_intentos:
+            continue  # crónico: se conserva siempre
         try:
-            fecha = datetime.strptime(fecha_str, "%Y-%m-%d")
-            dias_diff = (ahora - fecha).days
-            if dias_diff >= dias:
-                del fallidos[url_key]
-                eliminados += 1
+            fecha = datetime.strptime(entrada.get("fecha", ""), "%Y-%m-%d")
         except (ValueError, TypeError):
-            # Fecha inválida, eliminar por seguridad
-            del fallidos[url_key]
-            eliminados += 1
+            candidatas[url_key] = "fecha inválida"
+            continue
+        dias_diff = (ahora - fecha).days
+        if dias_diff >= dias:
+            candidatas[url_key] = f"hace {dias_diff} días"
 
-    if eliminados:
-        guardar_posts_fallidos(fallidos)
-        print(
-            f"  {GRAY}[PURGA] {eliminados} entrada(s) antigua(s) eliminada(s) "
-            f"de posts_fallidos.json{RESET}"
-        )
+    if not candidatas:
+        return
+
+    print(
+        f"\n  {YELLOW}[PURGA] {len(candidatas)} entrada(s) de posts_fallidos.json "
+        f"con {dias}+ días y menos de {min_intentos} intentos:{RESET}"
+    )
+    for i, (url_key, antig) in enumerate(candidatas.items()):
+        if i == 10:
+            print(f"  {GRAY}     … y {len(candidatas) - 10} más{RESET}")
+            break
+        nombre = url_key.rstrip("/").split("/")[-1][:40]
+        intentos = fallidos[url_key].get("intentos", 0)
+        print(f"  {GRAY}     {nombre:<40}  {intentos} intento(s)  {antig}{RESET}")
+
+    respuesta = preguntar(
+        f"  ¿Borrarlas? escribe s + Enter ({PURGA_ESPERA} s; "
+        f"sin respuesta no se borra nada): ",
+        PURGA_ESPERA,
+    )
+
+    if (respuesta or "").strip().lower() not in ("s", "si", "sí", "y", "yes"):
+        print(f"  {GRAY}[PURGA] No se borró nada.{RESET}\n")
+        return
+
+    for url_key in candidatas:
+        del fallidos[url_key]
+    guardar_posts_fallidos(fallidos)
+    print(f"  {GRAY}[PURGA] {len(candidatas)} entrada(s) eliminada(s).{RESET}\n")
 
 
 def extraer_dominio(url: str) -> str:
@@ -1916,10 +1986,9 @@ def main():
         f.write(str(os.getpid()))
     heartbeat_stop = iniciar_heartbeat()
 
-    # Purgar posts fallidos antiguos al inicio de cada ejecución
-    purgar_posts_fallidos()
-
-    # Abrir monitor en split de Windows Terminal
+    # Abrir monitor en split de Windows Terminal. Va antes que cualquier
+    # espera: `split-pane` divide la pestaña activa en ese momento, así que
+    # detrás de los 5 s de la purga caía en la pestaña a la que te hubieras ido.
     if IS_WINDOWS and os.environ.get("WT_SESSION"):
         monitor_script = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "monitor.py"
@@ -1949,6 +2018,10 @@ def main():
                 )
             except OSError:
                 pass
+
+    # Ofrecer la purga de posts fallidos antiguos (sin respuesta no borra).
+    # Después del monitor: el foco ya volvió a este panel cuando pregunta.
+    purgar_posts_fallidos()
 
     try:
         if not shutil.which(GDL_CFG["executable"]):
